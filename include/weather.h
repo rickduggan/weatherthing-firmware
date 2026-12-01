@@ -70,6 +70,9 @@ bool weather_is_fetching();
 // Check if weather data is stale (hasn't been updated in a while)
 bool weather_is_stale();
 
+// True when the latest fetch (both providers, if falling back) got no data
+bool weather_last_fetch_failed();
+
 // Get age of weather data in seconds (0 if never fetched)
 uint32_t weather_data_age_secs();
 

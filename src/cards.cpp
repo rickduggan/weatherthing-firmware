@@ -169,6 +169,8 @@ static uint8_t g_currentCard = 0;
 // shows the failure as soon as it comes up again)
 static volatile bool g_rssFailed = false;
 static volatile bool g_ytFailed = false;
+static volatile bool g_tickerFailed = false;
+static volatile bool g_stockFailed = false;
 static uint32_t g_lastTick = 0;
 static uint32_t g_lastBgSecondTick = 0;
 static bool g_lastBtn1 = false;
@@ -2183,9 +2185,14 @@ static void renderAPWelcomeScreen(uint32_t now)
 // card, before the overlays. On weather cards it hides the furthest forecast hour.
 static bool currentCardFetchFailed()
 {
-    if (g_currentCard == CARD_YOUTUBE) return g_ytFailed;
-    if (g_currentCard == CARD_RSS) return g_rssFailed;
-    return false;
+    switch (g_currentCard) {
+        case CARD_WEATHER: return weather_last_fetch_failed();
+        case CARD_BTC:     return g_tickerFailed;
+        case CARD_STOCK:   return g_stockFailed;
+        case CARD_RSS:     return g_rssFailed;
+        case CARD_YOUTUBE: return g_ytFailed;
+        default:           return false;
+    }
 }
 
 static void drawWifiLostMarker(uint32_t now)
@@ -3964,7 +3971,9 @@ static void clock_render()
     wt_display_clear();
     wt_timeline_clear();
 
-    if (net_is_ap_mode() || !g_clockTimeValid)
+    // No time yet (never synced since power-on). In AP mode the time is still good when the
+    // board fell back to its setup AP after losing a router it had synced through.
+    if (!g_clockTimeValid)
     {
         // Error state - show red indicator
         uint32_t red = wt_color(255, 50, 50);
@@ -9706,10 +9715,12 @@ static void ticker_fetch_job(void* ctx)
     (void)ctx;
 
     if (WiFi.status() != WL_CONNECTED) {
+        g_tickerFailed = true;
         g_tickerFetchInFlight = false;
         return;
     }
 
+    bool gotPrice = false;
     HTTPClient http;
     http.begin("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd");
     http.setTimeout(15000);
@@ -9742,6 +9753,7 @@ static void ticker_fetch_job(void* ctx)
                 g_tickerPrice = newPrice;
                 g_tickerValid = true;
                 portEXIT_CRITICAL(&g_cardsMux);
+                gotPrice = true;
 
                 Serial.print("BTC: $");
                 Serial.println(newPrice);
@@ -9750,6 +9762,7 @@ static void ticker_fetch_job(void* ctx)
     }
     http.end();
 
+    g_tickerFailed = !gotPrice;
     g_tickerFetchInFlight = false;
 }
 
@@ -9909,6 +9922,7 @@ static void stock_fetch_job(void* ctx)
     }
 
     if (WiFi.status() != WL_CONNECTED) {
+        g_stockFailed = true;
         g_stockFetchInFlight = false;
         return;
     }
@@ -9918,6 +9932,7 @@ static void stock_fetch_job(void* ctx)
     url += cfg.stockSymbol;
     url += "?interval=1d&range=1d";
 
+    bool gotPrice = false;
     HTTPClient http;
     http.begin(url);
     http.setTimeout(10000);
@@ -9948,6 +9963,7 @@ static void stock_fetch_job(void* ctx)
                 g_stockPrice = newPrice;
                 g_stockValid = true;
                 portEXIT_CRITICAL(&g_cardsMux);
+                gotPrice = true;
 
                 Serial.print("Stock ");
                 Serial.print(cfg.stockSymbol);
@@ -9958,6 +9974,7 @@ static void stock_fetch_job(void* ctx)
     }
     http.end();
 
+    g_stockFailed = !gotPrice;
     g_stockFetchInFlight = false;
 }
 
