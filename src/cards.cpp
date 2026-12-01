@@ -2174,13 +2174,44 @@ static void renderAPWelcomeScreen(uint32_t now)
     }
 }
 
-// Wi-Fi lost: blink the top-right pixel red (on every card and on the setup screen),
-// so stale data is visibly stale. Drawn after the card, before the overlays.
+// Wi-Fi lost: blink the rightmost timeline LED red (on every card and on the setup
+// screen), so stale data is visibly stale without covering the card. Drawn after the
+// card, before the overlays. On weather cards it hides the furthest forecast hour.
 static void drawWifiLostMarker(uint32_t now)
 {
     if (net_wifi_lost() && (now / 1000) % 2 == 0) {
-        wt_display_set_pixel_xy(WT_MATRIX_WIDTH - 1, WT_MATRIX_HEIGHT - 1, wt_color(160, 0, 0));
+        wt_timeline_set_pixel(WT_TIMELINE_PIXELS - 1, wt_color(160, 0, 0));
     }
+}
+
+// Wi-Fi lost after the clock was set (NTP at some point; the system time survives a
+// software restart): show the clock, with the red timeline marker, instead of cards that
+// can't refresh. The rotation picks up where it was once Wi-Fi is back. Returns true
+// when it drew the frame.
+static bool g_offlineClock = false;
+static bool renderOfflineClock(uint32_t now, uint32_t dt)
+{
+    bool want = net_wifi_lost() && time(nullptr) > 1704067200;  // after 2024-01-01: clock was set
+    if (want != g_offlineClock)
+    {
+        g_offlineClock = want;
+        if (want)
+        {
+            g_cards[CARD_CLOCK].setup();
+            Serial.println("Cards: Wi-Fi lost, showing the clock");
+        }
+        else
+        {
+            g_cards[g_currentCard].setup();
+            g_lastAutoCycle = now;
+            Serial.println("Cards: Wi-Fi back, resuming the rotation");
+        }
+    }
+    if (!want) return false;
+    g_cards[CARD_CLOCK].update(now, dt);
+    g_cards[CARD_CLOCK].render();
+    drawWifiLostMarker(now);
+    return true;
 }
 
 void cards_loop()
@@ -2211,6 +2242,12 @@ void cards_loop()
     // Show friendly AP welcome screen if in AP mode
     if (net_is_ap_mode())
     {
+        if (renderOfflineClock(now, dt))
+        {
+            handleButtons(now);
+            wt_leds_show();
+            return;
+        }
         renderAPWelcomeScreen(now);
         drawWifiLostMarker(now);  // the setup screen after a lost router, not first-time setup
         handleButtons(now); // Still allow button presses
@@ -2230,6 +2267,14 @@ void cards_loop()
 
     if (g_cardCount == 0)
     {
+        return;
+    }
+
+    if (renderOfflineClock(now, dt))
+    {
+        applySoundReactiveOverlay(now);
+        custom_overlay_apply(now);
+        wt_leds_show();
         return;
     }
     
