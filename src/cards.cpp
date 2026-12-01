@@ -2174,6 +2174,15 @@ static void renderAPWelcomeScreen(uint32_t now)
     }
 }
 
+// Wi-Fi lost: blink the top-right pixel red (on every card and on the setup screen),
+// so stale data is visibly stale. Drawn after the card, before the overlays.
+static void drawWifiLostMarker(uint32_t now)
+{
+    if (net_wifi_lost() && (now / 1000) % 2 == 0) {
+        wt_display_set_pixel_xy(WT_MATRIX_WIDTH - 1, WT_MATRIX_HEIGHT - 1, wt_color(160, 0, 0));
+    }
+}
+
 void cards_loop()
 {
     uint32_t now = millis();
@@ -2203,6 +2212,7 @@ void cards_loop()
     if (net_is_ap_mode())
     {
         renderAPWelcomeScreen(now);
+        drawWifiLostMarker(now);  // the setup screen after a lost router, not first-time setup
         handleButtons(now); // Still allow button presses
         wt_leds_show();
         return;
@@ -2391,10 +2401,7 @@ void cards_loop()
     card.update(now, dt);
     card.render();
 
-    // Wi-Fi lost: blink the top-right pixel red on every card, so stale data is visibly stale
-    if (net_wifi_lost() && (now / 1000) % 2 == 0) {
-        wt_display_set_pixel_xy(WT_MATRIX_WIDTH - 1, WT_MATRIX_HEIGHT - 1, wt_color(160, 0, 0));
-    }
+    drawWifiLostMarker(now);
 
     applySoundReactiveOverlay(now);
 

@@ -20,6 +20,8 @@
 
 #include <esp_heap_caps.h>
 #include <esp_task_wdt.h>
+#include "ping/ping_sock.h"
+#include "lwip/ip_addr.h"
 
 enum NetState
 {
@@ -43,7 +45,19 @@ static unsigned long g_staConnectStart = 0;
 // WIFI_RETRY_MS, and after WIFI_RESTART_MS down it restarts the board. A board that
 // fell back to its setup AP with saved credentials (the router was down at boot)
 // restarts after WIFI_AP_RETRY_MS with no client on the AP, to try the router again.
+//
+// The link can also go dead while the ESP32 still reports WL_CONNECTED (2026-12-01: the
+// board stayed associated, but DNS and every fetch failed, so the social cards pulsed
+// "loading" forever). So while associated it pings the gateway (WIFI_PING_COUNT echoes,
+// every WIFI_PING_EVERY_MS, every WIFI_PING_FAST_MS while failing). WIFI_PING_FAILS rounds
+// in a row with no reply count as a lost link, handled as above. This only arms once the
+// gateway has answered a ping at least once (remembered in NVS), so a router that never
+// answers pings can't cause a restart loop.
 static const uint32_t WIFI_RETRY_MS = 30000;
+static const uint32_t WIFI_PING_EVERY_MS = 60000;
+static const uint32_t WIFI_PING_FAST_MS = 10000;
+static const uint32_t WIFI_PING_COUNT = 3;
+static const uint32_t WIFI_PING_FAILS = 3;
 static const uint32_t WIFI_RESTART_MS = 10UL * 60UL * 1000UL;
 static const uint32_t WIFI_AP_RETRY_MS = 5UL * 60UL * 1000UL;
 
@@ -61,6 +75,17 @@ static volatile uint8_t g_lastDiscReason = 0;   // wifi_err_reason_t of the late
 static uint32_t g_wifiRestarts = 0;
 static uint8_t g_lastRestartWhy = WIFI_RESTART_NONE;
 static uint8_t g_lastRestartReason = 0;
+static bool g_gwAnswersPing = false;            // NVS "gw_ping": the gateway has answered a ping
+
+// Gateway ping state. The ping task only sets g_pingReplies and then g_pingDone;
+// net_loop starts and deletes sessions.
+static esp_ping_handle_t g_pingHandle = nullptr;
+static volatile bool g_pingDone = false;
+static volatile uint32_t g_pingReplies = 0;
+static unsigned long g_lastPingStart = 0;
+static uint32_t g_pingFails = 0;                // rounds in a row with no reply
+static uint32_t g_pingRounds = 0;               // since boot
+static uint32_t g_pingLosses = 0;               // link losses found by ping (also in g_linkLosses)
 
 static WebServer server(80);
 static Preferences g_prefs;
@@ -2570,6 +2595,14 @@ static void handleApiDiag()
     json += String(g_retries);
     json += ",\"wifi_down_s\":";
     json += String(g_linkDown ? (uint32_t)((millis() - g_linkDownSince) / 1000UL) : 0);
+    json += ",\"wifi_ping_losses\":";
+    json += String(g_pingLosses);
+    json += ",\"wifi_ping_fails\":";
+    json += String(g_pingFails);
+    json += ",\"wifi_ping_rounds\":";
+    json += String(g_pingRounds);
+    json += ",\"wifi_gw_answers_ping\":";
+    json += g_gwAnswersPing ? "1" : "0";
     json += ",\"wifi_last_disc_reason\":";
     json += String((unsigned)g_lastDiscReason);
     json += ",\"wifi_recovery_restarts\":";
@@ -2817,6 +2850,7 @@ static void loadWifiRecoveryStats()
         g_wifiRestarts = g_prefs.getUInt("rst_n", 0);
         g_lastRestartWhy = g_prefs.getUChar("rst_why", WIFI_RESTART_NONE);
         g_lastRestartReason = g_prefs.getUChar("rst_rsn", 0);
+        g_gwAnswersPing = g_prefs.getBool("gw_ping", false);
         g_prefs.end();
     }
 }
@@ -2836,6 +2870,68 @@ static void restartForWifi(uint8_t why)
     Serial.flush();
     delay(100);
     ESP.restart();
+}
+
+static void onPingEnd(esp_ping_handle_t hdl, void *args)
+{
+    (void)args;
+    uint32_t replies = 0;
+    esp_ping_get_profile(hdl, ESP_PING_PROF_REPLY, &replies, sizeof(replies));
+    g_pingReplies = replies;
+    g_pingDone = true;
+}
+
+// Called from net_loop while associated: collect the last round's result, start the next.
+static void gatewayPingTick(unsigned long now)
+{
+    if (g_pingHandle && g_pingDone)
+    {
+        esp_ping_delete_session(g_pingHandle);
+        g_pingHandle = nullptr;
+        g_pingRounds++;
+        if (g_pingReplies > 0)
+        {
+            g_pingFails = 0;
+            if (!g_gwAnswersPing)
+            {
+                g_gwAnswersPing = true;
+                if (g_prefs.begin("wtnet", false))
+                {
+                    g_prefs.putBool("gw_ping", true);
+                    g_prefs.end();
+                }
+                Serial.println("WiFi: gateway answers ping, dead-link check armed");
+            }
+        }
+        else if (g_gwAnswersPing)
+        {
+            g_pingFails++;
+            Serial.printf("WiFi: gateway ping failed (%lu in a row)\n", (unsigned long)g_pingFails);
+        }
+    }
+    if (g_pingHandle) return;  // a round is still running
+
+    uint32_t every = (g_pingFails > 0 || g_linkDown) ? WIFI_PING_FAST_MS : WIFI_PING_EVERY_MS;
+    if (g_lastPingStart != 0 && now - g_lastPingStart < every) return;
+
+    IPAddress gw = WiFi.gatewayIP();
+    if (gw == IPAddress((uint32_t)0)) return;
+
+    esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+    IP_ADDR4(&cfg.target_addr, gw[0], gw[1], gw[2], gw[3]);
+    cfg.count = WIFI_PING_COUNT;
+    cfg.interval_ms = 500;
+    cfg.timeout_ms = 1000;
+    esp_ping_callbacks_t cbs = {};
+    cbs.on_ping_end = onPingEnd;
+    g_pingDone = false;
+    g_lastPingStart = now;
+    if (esp_ping_new_session(&cfg, &cbs, &g_pingHandle) != ESP_OK)
+    {
+        g_pingHandle = nullptr;
+        return;
+    }
+    esp_ping_start(g_pingHandle);
 }
 
 static void onStaDisconnected(WiFiEvent_t event, WiFiEventInfo_t info)
@@ -4226,7 +4322,13 @@ void net_loop()
     if (g_state == NET_STATE_STA_RUNNING)
     {
         unsigned long now = millis();
-        if (WiFi.status() == WL_CONNECTED)
+        bool associated = WiFi.status() == WL_CONNECTED;
+        if (associated)
+        {
+            gatewayPingTick(now);
+        }
+        bool deadLink = associated && g_gwAnswersPing && g_pingFails >= WIFI_PING_FAILS;
+        if (associated && !deadLink)
         {
             if (g_linkDown)
             {
@@ -4242,7 +4344,15 @@ void net_loop()
             g_linkDownSince = now;
             g_lastRetry = now;
             g_linkLosses++;
-            Serial.printf("WiFi: link lost (reason %u)\n", (unsigned)g_lastDiscReason);
+            if (deadLink)
+            {
+                g_pingLosses++;
+                Serial.printf("WiFi: link dead, gateway not answering (%lu ping rounds)\n", (unsigned long)g_pingFails);
+            }
+            else
+            {
+                Serial.printf("WiFi: link lost (reason %u)\n", (unsigned)g_lastDiscReason);
+            }
         }
         else if (now - g_linkDownSince >= WIFI_RESTART_MS)
         {
