@@ -165,6 +165,10 @@ static const uint8_t CARD_STOPWATCH = 15;
 
 static const uint8_t g_cardCount = sizeof(g_cards) / sizeof(g_cards[0]);
 static uint8_t g_currentCard = 0;
+// The last RSS / YouTube fetch got nothing (kept across card switches, so the card
+// shows the failure as soon as it comes up again)
+static volatile bool g_rssFailed = false;
+static volatile bool g_ytFailed = false;
 static uint32_t g_lastTick = 0;
 static uint32_t g_lastBgSecondTick = 0;
 static bool g_lastBtn1 = false;
@@ -2177,6 +2181,13 @@ static void renderAPWelcomeScreen(uint32_t now)
 // Wi-Fi lost: blink the rightmost timeline LED red (on every card and on the setup
 // screen), so stale data is visibly stale without covering the card. Drawn after the
 // card, before the overlays. On weather cards it hides the furthest forecast hour.
+static bool currentCardFetchFailed()
+{
+    if (g_currentCard == CARD_YOUTUBE) return g_ytFailed;
+    if (g_currentCard == CARD_RSS) return g_rssFailed;
+    return false;
+}
+
 static void drawWifiLostMarker(uint32_t now)
 {
     if (net_wifi_lost() && (now / 1000) % 2 == 0) {
@@ -2447,6 +2458,10 @@ void cards_loop()
     card.render();
 
     drawWifiLostMarker(now);
+    // The card's last fetch failed (same marker: what it shows is stale or missing)
+    if (!net_wifi_lost() && currentCardFetchFailed() && (now / 1000) % 2 == 0) {
+        wt_timeline_set_pixel(WT_TIMELINE_PIXELS - 1, wt_color(160, 0, 0));
+    }
 
     applySoundReactiveOverlay(now);
 
@@ -11265,6 +11280,11 @@ static void rss_fetch_job(void* ctx)
 {
     (void)ctx;
     fetchRSS();
+    bool valid;
+    portENTER_CRITICAL(&g_cardsMux);
+    valid = g_rssValid;
+    portEXIT_CRITICAL(&g_cardsMux);
+    g_rssFailed = !valid && strlen(settings_get().rssUrl) >= 5;  // not "Configure RSS URL"
     g_rssFetchInFlight = false;
 }
 
@@ -11554,7 +11574,7 @@ static void drawTikTokIcon(uint8_t x, uint8_t y) {
 }
 
 // Helper to render social count with icon
-static void renderSocialCard(void (*drawIcon)(uint8_t, uint8_t), uint32_t count, bool valid, uint32_t brandColor) {
+static void renderSocialCard(void (*drawIcon)(uint8_t, uint8_t), uint32_t count, bool valid, uint32_t brandColor, bool failed = false) {
     wt_display_clear();
     wt_timeline_clear();
     
@@ -11562,14 +11582,11 @@ static void renderSocialCard(void (*drawIcon)(uint8_t, uint8_t), uint32_t count,
     drawIcon(0, 0);
     
     if (!valid) {
-        if (net_wifi_lost()) {
-            // Offline: a steady red dot, not the loading pulse (that looked like a broken card)
-            wt_display_set_pixel_xy(10, 3, wt_color(160, 0, 0));
-            return;
-        }
-        // Pulsing dot while loading
+        // Pulsing dot while loading: white, or red once a fetch has failed or Wi-Fi is lost
+        // (a white pulse that never ends looked like a broken card)
         uint8_t b = 50 + (millis() / 10) % 100;
-        wt_display_set_pixel_xy(10, 3, wt_color(b, b, b));
+        bool bad = failed || net_wifi_lost();
+        wt_display_set_pixel_xy(10, 3, bad ? wt_color(b + 60, 0, 0) : wt_color(b, b, b));
         return;
     }
     
@@ -11659,6 +11676,7 @@ static void youtube_fetch_job(void* ctx)
         portENTER_CRITICAL(&g_cardsMux);
         g_ytValid = false;
         portEXIT_CRITICAL(&g_cardsMux);
+        g_ytFailed = true;
         g_ytFetchInFlight = false;
         return;
     }
@@ -11675,6 +11693,7 @@ static void youtube_fetch_job(void* ctx)
 
     Serial.printf("[YouTube] API response: %d\n", code);
 
+    bool gotCount = false;
     if (code == 200) {
         String payload = http.getString();
         int subIdx = payload.indexOf("\"subscriberCount\"");
@@ -11687,12 +11706,14 @@ static void youtube_fetch_job(void* ctx)
                 g_ytSubs = subs;
                 g_ytValid = true;
                 portEXIT_CRITICAL(&g_cardsMux);
+                gotCount = true;
                 Serial.printf("[YouTube] Subscribers: %lu\n", (unsigned long)subs);
             }
         }
     }
     http.end();
 
+    g_ytFailed = !gotCount;
     g_ytFetchInFlight = false;
 }
 
@@ -11727,7 +11748,7 @@ static void youtube_render() {
     subs = g_ytSubs;
     valid = g_ytValid;
     portEXIT_CRITICAL(&g_cardsMux);
-    renderSocialCard(drawYouTubeIcon, subs, valid, wt_color(255, 0, 0));
+    renderSocialCard(drawYouTubeIcon, subs, valid, wt_color(255, 0, 0), g_ytFailed);
 }
 
 // ============== TWITCH CARD ==============
