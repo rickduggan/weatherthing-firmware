@@ -20,6 +20,7 @@ static WeatherData g_current = {0, WEATHER_SUNNY, false};
 static ForecastSlot g_forecast[12];
 static uint32_t g_lastAttempt = 0;
 static uint32_t g_lastSuccess = 0;
+static volatile bool g_lastFetchFailed = false;  // the latest fetch got no data
 static const uint32_t FETCH_INTERVAL = 600000; // 10 minutes
 static const uint32_t RETRY_INTERVAL = 30000; // 30 seconds
 static const uint32_t STALE_THRESHOLD = 1800000; // 30 minutes - data considered stale
@@ -679,6 +680,7 @@ void weather_update()
         portENTER_CRITICAL(&g_weatherMux);
         g_isFetching = false;
         g_weatherFetchQueued = false;
+        g_lastFetchFailed = !ok;
 
         if (ok)
         {
@@ -820,6 +822,11 @@ bool weather_is_fetching()
     out = g_isFetching;
     portEXIT_CRITICAL(&g_weatherMux);
     return out;
+}
+
+bool weather_last_fetch_failed()
+{
+    return g_lastFetchFailed;
 }
 
 bool weather_is_stale()

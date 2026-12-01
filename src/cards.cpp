@@ -165,6 +165,12 @@ static const uint8_t CARD_STOPWATCH = 15;
 
 static const uint8_t g_cardCount = sizeof(g_cards) / sizeof(g_cards[0]);
 static uint8_t g_currentCard = 0;
+// The last RSS / YouTube fetch got nothing (kept across card switches, so the card
+// shows the failure as soon as it comes up again)
+static volatile bool g_rssFailed = false;
+static volatile bool g_ytFailed = false;
+static volatile bool g_tickerFailed = false;
+static volatile bool g_stockFailed = false;
 static uint32_t g_lastTick = 0;
 static uint32_t g_lastBgSecondTick = 0;
 static bool g_lastBtn1 = false;
@@ -2174,6 +2180,58 @@ static void renderAPWelcomeScreen(uint32_t now)
     }
 }
 
+// Wi-Fi lost: blink the rightmost timeline LED red (on every card and on the setup
+// screen), so stale data is visibly stale without covering the card. Drawn after the
+// card, before the overlays. On weather cards it hides the furthest forecast hour.
+static bool currentCardFetchFailed()
+{
+    switch (g_currentCard) {
+        case CARD_WEATHER: return weather_last_fetch_failed();
+        case CARD_BTC:     return g_tickerFailed;
+        case CARD_STOCK:   return g_stockFailed;
+        case CARD_RSS:     return g_rssFailed;
+        case CARD_YOUTUBE: return g_ytFailed;
+        default:           return false;
+    }
+}
+
+static void drawWifiLostMarker(uint32_t now)
+{
+    if (net_wifi_lost() && (now / 1000) % 2 == 0) {
+        wt_timeline_set_pixel(WT_TIMELINE_PIXELS - 1, wt_color(160, 0, 0));
+    }
+}
+
+// Wi-Fi lost after the clock was set (NTP at some point; the system time survives a
+// software restart): show the clock, with the red timeline marker, instead of cards that
+// can't refresh. The rotation picks up where it was once Wi-Fi is back. Returns true
+// when it drew the frame.
+static bool g_offlineClock = false;
+static bool renderOfflineClock(uint32_t now, uint32_t dt)
+{
+    bool want = net_wifi_lost() && time(nullptr) > 1704067200;  // after 2024-01-01: clock was set
+    if (want != g_offlineClock)
+    {
+        g_offlineClock = want;
+        if (want)
+        {
+            g_cards[CARD_CLOCK].setup();
+            Serial.println("Cards: Wi-Fi lost, showing the clock");
+        }
+        else
+        {
+            g_cards[g_currentCard].setup();
+            g_lastAutoCycle = now;
+            Serial.println("Cards: Wi-Fi back, resuming the rotation");
+        }
+    }
+    if (!want) return false;
+    g_cards[CARD_CLOCK].update(now, dt);
+    g_cards[CARD_CLOCK].render();
+    drawWifiLostMarker(now);
+    return true;
+}
+
 void cards_loop()
 {
     uint32_t now = millis();
@@ -2202,7 +2260,14 @@ void cards_loop()
     // Show friendly AP welcome screen if in AP mode
     if (net_is_ap_mode())
     {
+        if (renderOfflineClock(now, dt))
+        {
+            handleButtons(now);
+            wt_leds_show();
+            return;
+        }
         renderAPWelcomeScreen(now);
+        drawWifiLostMarker(now);  // the setup screen after a lost router, not first-time setup
         handleButtons(now); // Still allow button presses
         wt_leds_show();
         return;
@@ -2220,6 +2285,14 @@ void cards_loop()
 
     if (g_cardCount == 0)
     {
+        return;
+    }
+
+    if (renderOfflineClock(now, dt))
+    {
+        applySoundReactiveOverlay(now);
+        custom_overlay_apply(now);
+        wt_leds_show();
         return;
     }
     
@@ -2390,6 +2463,12 @@ void cards_loop()
     Card &card = g_cards[g_currentCard];
     card.update(now, dt);
     card.render();
+
+    drawWifiLostMarker(now);
+    // The card's last fetch failed (same marker: what it shows is stale or missing)
+    if (!net_wifi_lost() && currentCardFetchFailed() && (now / 1000) % 2 == 0) {
+        wt_timeline_set_pixel(WT_TIMELINE_PIXELS - 1, wt_color(160, 0, 0));
+    }
 
     applySoundReactiveOverlay(now);
 
@@ -3892,7 +3971,9 @@ static void clock_render()
     wt_display_clear();
     wt_timeline_clear();
 
-    if (net_is_ap_mode() || !g_clockTimeValid)
+    // No time yet (never synced since power-on). In AP mode the time is still good when the
+    // board fell back to its setup AP after losing a router it had synced through.
+    if (!g_clockTimeValid)
     {
         // Error state - show red indicator
         uint32_t red = wt_color(255, 50, 50);
@@ -9634,10 +9715,12 @@ static void ticker_fetch_job(void* ctx)
     (void)ctx;
 
     if (WiFi.status() != WL_CONNECTED) {
+        g_tickerFailed = true;
         g_tickerFetchInFlight = false;
         return;
     }
 
+    bool gotPrice = false;
     HTTPClient http;
     http.begin("https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd");
     http.setTimeout(15000);
@@ -9670,6 +9753,7 @@ static void ticker_fetch_job(void* ctx)
                 g_tickerPrice = newPrice;
                 g_tickerValid = true;
                 portEXIT_CRITICAL(&g_cardsMux);
+                gotPrice = true;
 
                 Serial.print("BTC: $");
                 Serial.println(newPrice);
@@ -9678,6 +9762,7 @@ static void ticker_fetch_job(void* ctx)
     }
     http.end();
 
+    g_tickerFailed = !gotPrice;
     g_tickerFetchInFlight = false;
 }
 
@@ -9837,6 +9922,7 @@ static void stock_fetch_job(void* ctx)
     }
 
     if (WiFi.status() != WL_CONNECTED) {
+        g_stockFailed = true;
         g_stockFetchInFlight = false;
         return;
     }
@@ -9846,6 +9932,7 @@ static void stock_fetch_job(void* ctx)
     url += cfg.stockSymbol;
     url += "?interval=1d&range=1d";
 
+    bool gotPrice = false;
     HTTPClient http;
     http.begin(url);
     http.setTimeout(10000);
@@ -9876,6 +9963,7 @@ static void stock_fetch_job(void* ctx)
                 g_stockPrice = newPrice;
                 g_stockValid = true;
                 portEXIT_CRITICAL(&g_cardsMux);
+                gotPrice = true;
 
                 Serial.print("Stock ");
                 Serial.print(cfg.stockSymbol);
@@ -9886,6 +9974,7 @@ static void stock_fetch_job(void* ctx)
     }
     http.end();
 
+    g_stockFailed = !gotPrice;
     g_stockFetchInFlight = false;
 }
 
@@ -11208,6 +11297,11 @@ static void rss_fetch_job(void* ctx)
 {
     (void)ctx;
     fetchRSS();
+    bool valid;
+    portENTER_CRITICAL(&g_cardsMux);
+    valid = g_rssValid;
+    portEXIT_CRITICAL(&g_cardsMux);
+    g_rssFailed = !valid && strlen(settings_get().rssUrl) >= 5;  // not "Configure RSS URL"
     g_rssFetchInFlight = false;
 }
 
@@ -11497,7 +11591,7 @@ static void drawTikTokIcon(uint8_t x, uint8_t y) {
 }
 
 // Helper to render social count with icon
-static void renderSocialCard(void (*drawIcon)(uint8_t, uint8_t), uint32_t count, bool valid, uint32_t brandColor) {
+static void renderSocialCard(void (*drawIcon)(uint8_t, uint8_t), uint32_t count, bool valid, uint32_t brandColor, bool failed = false) {
     wt_display_clear();
     wt_timeline_clear();
     
@@ -11505,9 +11599,11 @@ static void renderSocialCard(void (*drawIcon)(uint8_t, uint8_t), uint32_t count,
     drawIcon(0, 0);
     
     if (!valid) {
-        // Pulsing dot while loading
+        // Pulsing dot while loading: white, or red once a fetch has failed or Wi-Fi is lost
+        // (a white pulse that never ends looked like a broken card)
         uint8_t b = 50 + (millis() / 10) % 100;
-        wt_display_set_pixel_xy(10, 3, wt_color(b, b, b));
+        bool bad = failed || net_wifi_lost();
+        wt_display_set_pixel_xy(10, 3, bad ? wt_color(b + 60, 0, 0) : wt_color(b, b, b));
         return;
     }
     
@@ -11597,6 +11693,7 @@ static void youtube_fetch_job(void* ctx)
         portENTER_CRITICAL(&g_cardsMux);
         g_ytValid = false;
         portEXIT_CRITICAL(&g_cardsMux);
+        g_ytFailed = true;
         g_ytFetchInFlight = false;
         return;
     }
@@ -11613,6 +11710,7 @@ static void youtube_fetch_job(void* ctx)
 
     Serial.printf("[YouTube] API response: %d\n", code);
 
+    bool gotCount = false;
     if (code == 200) {
         String payload = http.getString();
         int subIdx = payload.indexOf("\"subscriberCount\"");
@@ -11625,12 +11723,14 @@ static void youtube_fetch_job(void* ctx)
                 g_ytSubs = subs;
                 g_ytValid = true;
                 portEXIT_CRITICAL(&g_cardsMux);
+                gotCount = true;
                 Serial.printf("[YouTube] Subscribers: %lu\n", (unsigned long)subs);
             }
         }
     }
     http.end();
 
+    g_ytFailed = !gotCount;
     g_ytFetchInFlight = false;
 }
 
@@ -11665,7 +11765,7 @@ static void youtube_render() {
     subs = g_ytSubs;
     valid = g_ytValid;
     portEXIT_CRITICAL(&g_cardsMux);
-    renderSocialCard(drawYouTubeIcon, subs, valid, wt_color(255, 0, 0));
+    renderSocialCard(drawYouTubeIcon, subs, valid, wt_color(255, 0, 0), g_ytFailed);
 }
 
 // ============== TWITCH CARD ==============
