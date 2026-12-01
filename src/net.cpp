@@ -36,6 +36,32 @@ static String g_pass;
 static bool g_isApMode = false;
 static unsigned long g_staConnectStart = 0;
 
+// Wi-Fi recovery. Once connected, the board used to rely on the ESP32 core's own
+// auto-reconnect; when that gave up, it stayed offline until power-cycled (no AP
+// fallback either, since that only runs on the first connect). net_loop now watches
+// the link: after WIFI_RETRY_MS down it reconnects (WiFi.disconnect + begin) every
+// WIFI_RETRY_MS, and after WIFI_RESTART_MS down it restarts the board. A board that
+// fell back to its setup AP with saved credentials (the router was down at boot)
+// restarts after WIFI_AP_RETRY_MS with no client on the AP, to try the router again.
+static const uint32_t WIFI_RETRY_MS = 30000;
+static const uint32_t WIFI_RESTART_MS = 10UL * 60UL * 1000UL;
+static const uint32_t WIFI_AP_RETRY_MS = 5UL * 60UL * 1000UL;
+
+enum WifiRestartWhy : uint8_t { WIFI_RESTART_NONE = 0, WIFI_RESTART_STA_LOST = 1, WIFI_RESTART_AP_FALLBACK = 2 };
+
+static bool g_linkDown = false;
+static unsigned long g_linkDownSince = 0;
+static unsigned long g_lastRetry = 0;
+static unsigned long g_apStart = 0;
+static uint32_t g_linkLosses = 0;               // since boot
+static uint32_t g_linkRecoveries = 0;           // since boot
+static uint32_t g_retries = 0;                  // since boot
+static volatile uint8_t g_lastDiscReason = 0;   // wifi_err_reason_t of the latest disconnect event
+// Kept in NVS ("wtnet"), written only just before a recovery restart
+static uint32_t g_wifiRestarts = 0;
+static uint8_t g_lastRestartWhy = WIFI_RESTART_NONE;
+static uint8_t g_lastRestartReason = 0;
+
 static WebServer server(80);
 static Preferences g_prefs;
 
@@ -2505,7 +2531,7 @@ static void handleApiDiag()
     }
 
     String json;
-    json.reserve(256);
+    json.reserve(640);
     json += "{";
     json += "\"ok\":true";
     json += ",\"uptime_ms\":";
@@ -2536,6 +2562,24 @@ static void handleApiDiag()
     json += String(wifiStatus);
     json += ",\"wifi_rssi\":";
     json += String(wifiRssi);
+    json += ",\"wifi_link_losses\":";
+    json += String(g_linkLosses);
+    json += ",\"wifi_recoveries\":";
+    json += String(g_linkRecoveries);
+    json += ",\"wifi_retries\":";
+    json += String(g_retries);
+    json += ",\"wifi_down_s\":";
+    json += String(g_linkDown ? (uint32_t)((millis() - g_linkDownSince) / 1000UL) : 0);
+    json += ",\"wifi_last_disc_reason\":";
+    json += String((unsigned)g_lastDiscReason);
+    json += ",\"wifi_recovery_restarts\":";
+    json += String(g_wifiRestarts);
+    json += ",\"wifi_last_restart_why\":";
+    json += String((unsigned)g_lastRestartWhy);
+    json += ",\"wifi_last_restart_reason\":";
+    json += String((unsigned)g_lastRestartReason);
+    json += ",\"reset_reason\":";
+    json += String((int)esp_reset_reason());
     json += "}";
     server.send(200, "application/json", json);
 }
@@ -2725,6 +2769,7 @@ static void startAp()
 
     g_isApMode = true;
     g_state = NET_STATE_AP_RUNNING;
+    g_apStart = millis();
 
     if (MDNS.begin("weatherthing"))
     {
@@ -2758,11 +2803,65 @@ bool net_has_wifi_creds()
     return g_hasCreds;
 }
 
+bool net_wifi_lost()
+{
+    // Offline after having been set up: the link dropped, or the board fell back to
+    // its setup AP even though it has credentials. Not true while first connecting.
+    return g_linkDown || (g_isApMode && g_hasCreds);
+}
+
+static void loadWifiRecoveryStats()
+{
+    if (g_prefs.begin("wtnet", true))
+    {
+        g_wifiRestarts = g_prefs.getUInt("rst_n", 0);
+        g_lastRestartWhy = g_prefs.getUChar("rst_why", WIFI_RESTART_NONE);
+        g_lastRestartReason = g_prefs.getUChar("rst_rsn", 0);
+        g_prefs.end();
+    }
+}
+
+static void restartForWifi(uint8_t why)
+{
+    g_wifiRestarts++;
+    if (g_prefs.begin("wtnet", false))
+    {
+        g_prefs.putUInt("rst_n", g_wifiRestarts);
+        g_prefs.putUChar("rst_why", why);
+        g_prefs.putUChar("rst_rsn", g_lastDiscReason);
+        g_prefs.end();
+    }
+    Serial.printf("WiFi: restarting to recover (why=%u, last reason=%u, recovery restarts=%lu)\n",
+                  (unsigned)why, (unsigned)g_lastDiscReason, (unsigned long)g_wifiRestarts);
+    Serial.flush();
+    delay(100);
+    ESP.restart();
+}
+
+static void onStaDisconnected(WiFiEvent_t event, WiFiEventInfo_t info)
+{
+    (void)event;
+    // Our own WiFi.disconnect() (each reconnect attempt) reports ASSOC_LEAVE; skip it so the
+    // reason kept is the one from the router or the radio, i.e. why the link really went.
+    uint8_t reason = info.wifi_sta_disconnected.reason;
+    if (reason != WIFI_REASON_ASSOC_LEAVE)
+    {
+        g_lastDiscReason = reason;
+    }
+}
+
 void net_begin()
 {
     WiFi.persistent(false);
 
     loadCreds();
+    loadWifiRecoveryStats();
+    WiFi.onEvent(onStaDisconnected, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    if (g_wifiRestarts > 0)
+    {
+        Serial.printf("WiFi: %lu recovery restart(s) so far, last why=%u reason=%u\n",
+                      (unsigned long)g_wifiRestarts, (unsigned)g_lastRestartWhy, (unsigned)g_lastRestartReason);
+    }
 
     if (g_hasCreds && g_ssid.length() > 0)
     {
@@ -4122,6 +4221,47 @@ void net_loop()
             WiFi.disconnect(true);
             startAp();
         }
+    }
+
+    if (g_state == NET_STATE_STA_RUNNING)
+    {
+        unsigned long now = millis();
+        if (WiFi.status() == WL_CONNECTED)
+        {
+            if (g_linkDown)
+            {
+                g_linkDown = false;
+                g_linkRecoveries++;
+                Serial.printf("WiFi: back after %lus, IP %s\n",
+                              (unsigned long)((now - g_linkDownSince) / 1000UL), WiFi.localIP().toString().c_str());
+            }
+        }
+        else if (!g_linkDown)
+        {
+            g_linkDown = true;
+            g_linkDownSince = now;
+            g_lastRetry = now;
+            g_linkLosses++;
+            Serial.printf("WiFi: link lost (reason %u)\n", (unsigned)g_lastDiscReason);
+        }
+        else if (now - g_linkDownSince >= WIFI_RESTART_MS)
+        {
+            restartForWifi(WIFI_RESTART_STA_LOST);
+        }
+        else if (now - g_lastRetry >= WIFI_RETRY_MS)
+        {
+            g_lastRetry = now;
+            g_retries++;
+            Serial.printf("WiFi: still down after %lus (reason %u), reconnecting\n",
+                          (unsigned long)((now - g_linkDownSince) / 1000UL), (unsigned)g_lastDiscReason);
+            WiFi.disconnect();
+            WiFi.begin(g_ssid.c_str(), g_pass.c_str());
+        }
+    }
+    else if (g_state == NET_STATE_AP_RUNNING && g_hasCreds && g_ssid.length() > 0 &&
+             millis() - g_apStart >= WIFI_AP_RETRY_MS && WiFi.softAPgetStationNum() == 0)
+    {
+        restartForWifi(WIFI_RESTART_AP_FALLBACK);
     }
 
     if (g_state == NET_STATE_AP_RUNNING || g_state == NET_STATE_STA_RUNNING)

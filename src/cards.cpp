@@ -2391,6 +2391,11 @@ void cards_loop()
     card.update(now, dt);
     card.render();
 
+    // Wi-Fi lost: blink the top-right pixel red on every card, so stale data is visibly stale
+    if (net_wifi_lost() && (now / 1000) % 2 == 0) {
+        wt_display_set_pixel_xy(WT_MATRIX_WIDTH - 1, WT_MATRIX_HEIGHT - 1, wt_color(160, 0, 0));
+    }
+
     applySoundReactiveOverlay(now);
 
     custom_overlay_apply(now);
@@ -11505,6 +11510,11 @@ static void renderSocialCard(void (*drawIcon)(uint8_t, uint8_t), uint32_t count,
     drawIcon(0, 0);
     
     if (!valid) {
+        if (net_wifi_lost()) {
+            // Offline: a steady red dot, not the loading pulse (that looked like a broken card)
+            wt_display_set_pixel_xy(10, 3, wt_color(160, 0, 0));
+            return;
+        }
         // Pulsing dot while loading
         uint8_t b = 50 + (millis() / 10) % 100;
         wt_display_set_pixel_xy(10, 3, wt_color(b, b, b));
